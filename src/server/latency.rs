@@ -297,9 +297,9 @@ fn accept_connections(
                 }
 
                 // Register with epoll
-                // Using EPOLLET + EPOLLONESHOT (safe now that we drain buffers correctly)
+                // Using EPOLLET only (no ONESHOT to avoid race condition on re-arm)
                 let event = EpollEvent::new(
-                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT,
+                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
                     conn_fd as u64,
                 );
 
@@ -487,14 +487,14 @@ fn handle_connection(
         }
     }
 
-    // Re-arm epoll for this connection with EPOLLONESHOT
-    // Safe to use ONESHOT now that we properly drain buffers with continue
+    // Re-arm epoll for this connection
+    // No EPOLLONESHOT to avoid race condition between EAGAIN and re-arm
     let flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
         }
         _ => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLET
         }
     };
 

@@ -109,7 +109,7 @@ impl Connection {
             },
             read_buf: Vec::with_capacity(1024),   // Pre-allocate for typical request
             write_buf: Vec::with_capacity(4096),  // 4KB to avoid realloc for large Mget responses
-            epoll_flags: EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT,  // Level-triggered with oneshot
+            epoll_flags: EpollFlags::EPOLLIN | EpollFlags::EPOLLET,  // Initial flags
         }
     }
 }
@@ -275,9 +275,9 @@ fn event_loop(
     // Create epoll instance
     let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
 
-    // Register listening socket for level-triggered events
+    // Register listening socket for edge-triggered events
     let listen_event = EpollEvent::new(
-        EpollFlags::EPOLLIN,
+        EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
         listen_fd as u64,
     );
     unsafe {
@@ -385,10 +385,10 @@ fn accept_connections(
                     }
                 }
 
-                // Register with epoll using level-triggered mode with EPOLLONESHOT
-                // EPOLLONESHOT ensures atomic event delivery - must re-arm after handling
+                // Register with epoll
+                // Using EPOLLET only (no ONESHOT to avoid race condition on re-arm)
                 let event = EpollEvent::new(
-                    EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT,
+                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
                     conn_fd as u64,
                 );
 
@@ -590,20 +590,20 @@ fn handle_connection(
     }
 
     // Re-arm epoll for this connection
-    // CRITICAL: With EPOLLONESHOT, we MUST call modify() after every event to re-arm
-    // This is required for level-triggered mode to get the next event
+    // CRITICAL: Always call modify() even if flags haven't changed, as edge-triggered
+    // epoll may need explicit re-arm to catch subsequent events
     let desired_flags = match &conn.state {
         ConnState::WritingResponse { need_epollout, .. } => {
             // Only register EPOLLOUT if we actually hit EAGAIN on write
             // Most writes complete immediately, so this avoids unnecessary event overhead
             if *need_epollout {
-                EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLONESHOT
+                EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
             } else {
-                EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT
+                EpollFlags::EPOLLIN | EpollFlags::EPOLLET
             }
         }
         _ => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLONESHOT
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLET
         }
     };
 

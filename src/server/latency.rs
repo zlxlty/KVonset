@@ -53,6 +53,7 @@ enum ConnState {
 /// Per-connection metadata
 struct Connection {
     state: ConnState,
+    current_flags: EpollFlags,
 }
 
 impl Connection {
@@ -62,6 +63,8 @@ impl Connection {
                 buf: [0; 4],
                 pos: 0,
             },
+            // Initial flags: EPOLLIN | EPOLLET (no EPOLLOUT yet)
+            current_flags: EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
         }
     }
 }
@@ -487,9 +490,9 @@ fn handle_connection(
         }
     }
 
-    // Re-arm epoll for this connection
-    // No EPOLLONESHOT to avoid race condition between EAGAIN and re-arm
-    let flags = match &conn.state {
+    // Only modify epoll if interest flags have changed
+    // With EPOLLET (no ONESHOT), FD stays armed - only modify when flags change
+    let new_flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
             EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
         }
@@ -498,17 +501,22 @@ fn handle_connection(
         }
     };
 
-    let mut event = EpollEvent::new(flags, fd as u64);
+    // Only call modify if flags actually changed
+    if new_flags != conn.current_flags {
+        let mut event = EpollEvent::new(new_flags, fd as u64);
 
-    // CRITICAL: If re-arming fails, close connection to avoid hang
-    let modify_result = unsafe {
-        let borrowed_fd = BorrowedFd::borrow_raw(fd);
-        epoll.modify(&borrowed_fd, &mut event)
-    };
+        let modify_result = unsafe {
+            let borrowed_fd = BorrowedFd::borrow_raw(fd);
+            epoll.modify(&borrowed_fd, &mut event)
+        };
 
-    if let Err(e) = modify_result {
-        eprintln!("Failed to re-arm epoll for fd {}: {} - closing connection", fd, e);
-        return Err(anyhow::anyhow!("Failed to re-arm epoll: {}", e));
+        if let Err(e) = modify_result {
+            eprintln!("Failed to modify epoll for fd {}: {} - closing connection", fd, e);
+            return Err(anyhow::anyhow!("Failed to modify epoll: {}", e));
+        }
+
+        // Update tracked flags
+        conn.current_flags = new_flags;
     }
 
     Ok(())

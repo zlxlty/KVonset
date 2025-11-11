@@ -216,7 +216,7 @@ fn event_loop(
     loop {
         // Wait for events with timeout to prevent deadlock and allow periodic stats
         // 5 second timeout is long enough to be efficient, short enough to recover from issues
-        let timeout = EpollTimeout::try_from(5000).unwrap_or(EpollTimeout::ZERO);
+        let timeout = EpollTimeout::from(5000u16); // 5000 milliseconds = 5 seconds
         let n = match epoll.wait(&mut events, timeout) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -297,10 +297,9 @@ fn accept_connections(
                 }
 
                 // Register with epoll
-                // Note: Using EPOLLET (edge-triggered) WITHOUT EPOLLONESHOT
-                // ONESHOT + ET creates race condition where events are lost
+                // Using EPOLLET + EPOLLONESHOT (safe now that we drain buffers correctly)
                 let event = EpollEvent::new(
-                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
+                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT,
                     conn_fd as u64,
                 );
 
@@ -488,14 +487,14 @@ fn handle_connection(
         }
     }
 
-    // Re-arm epoll for this connection
-    // Note: No EPOLLONESHOT - we handle spurious events with state machine
+    // Re-arm epoll for this connection with EPOLLONESHOT
+    // Safe to use ONESHOT now that we properly drain buffers with continue
     let flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT
         }
         _ => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLET
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT
         }
     };
 

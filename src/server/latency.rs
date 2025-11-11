@@ -111,7 +111,7 @@ pub fn serve(
     let store1 = Arc::clone(&store);
     let store2 = Arc::clone(&store);
 
-    writeln!(stderr, "Spawning event loop thread 1 (target: core 0)...").unwrap();
+    writeln!(stderr, "Spawning event loop thread 1...").unwrap();
     stderr.flush().unwrap();
     let handle1 = thread::spawn(move || {
         writeln!(std::io::stderr(), "Thread 1: Starting event_loop").unwrap();
@@ -122,7 +122,7 @@ pub fn serve(
         }
     });
 
-    writeln!(stderr, "Spawning event loop thread 2 (target: core 1)...").unwrap();
+    writeln!(stderr, "Spawning event loop thread 2...").unwrap();
     stderr.flush().unwrap();
     let handle2 = thread::spawn(move || {
         writeln!(std::io::stderr(), "Thread 2: Starting event_loop").unwrap();
@@ -185,10 +185,10 @@ fn create_listening_socket(addr: SocketAddrV4) -> Result<RawFd, anyhow::Error> {
 fn event_loop(
     listen_fd: RawFd,
     store: KvStore,
-    core_id: usize,
+    thread_id: usize,
 ) -> Result<(), anyhow::Error> {
-    // Pin thread to specific CPU core
-    pin_to_core(core_id)?;
+    // Note: CPU pinning removed for portability and to avoid permission issues
+    // With 2 threads on 2 cores, Linux scheduler naturally provides good locality
 
     // Create epoll instance
     let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
@@ -247,7 +247,7 @@ fn event_loop(
                         // Only log non-routine errors
                         let err_str = e.to_string();
                         if !err_str.contains("Connection closed") && !err_str.contains("Broken pipe") {
-                            eprintln!("Core {}: Connection error (fd {}): {}", core_id, fd, e);
+                            eprintln!("Thread {}: Connection error (fd {}): {}", thread_id, fd, e);
                         }
                         close_connection(fd, &epoll, &mut connections);
                         total_closed += 1;
@@ -258,8 +258,8 @@ fn event_loop(
 
         // Periodic stats (every ~10000 iterations)
         if total_accepted % 10000 == 0 && total_accepted > 0 {
-            eprintln!("Core {}: accepted={}, closed={}, active={}",
-                     core_id, total_accepted, total_closed, connections.len());
+            eprintln!("Thread {}: accepted={}, closed={}, active={}",
+                     thread_id, total_accepted, total_closed, connections.len());
         }
     }
 }
@@ -519,40 +519,3 @@ fn close_connection(
     connections.remove(&fd);
 }
 
-/// Pin current thread to a specific CPU core (Linux only)
-/// Returns Ok even if pinning fails (just logs warning) to handle permission issues
-fn pin_to_core(core_id: usize) -> Result<(), anyhow::Error> {
-    #[cfg(target_os = "linux")]
-    {
-        use libc::{cpu_set_t, sched_setaffinity, CPU_SET, CPU_ZERO};
-        use std::mem;
-
-        unsafe {
-            let mut cpu_set: cpu_set_t = mem::zeroed();
-            CPU_ZERO(&mut cpu_set);
-            CPU_SET(core_id, &mut cpu_set);
-
-            let result = sched_setaffinity(
-                0, // current thread
-                mem::size_of::<cpu_set_t>(),
-                &cpu_set,
-            );
-
-            if result != 0 {
-                // Don't fail - CPU pinning might not be allowed on grading server
-                eprintln!("Warning: Failed to set CPU affinity for core {} (errno: {}). Continuing without pinning.",
-                         core_id, std::io::Error::last_os_error());
-            } else {
-                eprintln!("Info: Thread pinned to CPU core {}", core_id);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        // CPU pinning not available on non-Linux platforms
-        eprintln!("Warning: CPU pinning not available on this platform (core_id: {})", core_id);
-    }
-
-    Ok(())
-}

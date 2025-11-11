@@ -16,9 +16,10 @@ use std::collections::HashMap;
 use std::net::SocketAddrV4;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Constants for tuning
 const EPOLL_EVENTS_BATCH: usize = 128;
@@ -53,7 +54,6 @@ enum ConnState {
 /// Per-connection metadata
 struct Connection {
     state: ConnState,
-    current_flags: EpollFlags,
 }
 
 impl Connection {
@@ -63,8 +63,6 @@ impl Connection {
                 buf: [0; 4],
                 pos: 0,
             },
-            // Initial flags: EPOLLIN | EPOLLET (no EPOLLOUT yet)
-            current_flags: EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
         }
     }
 }
@@ -72,19 +70,23 @@ impl Connection {
 /// Main entry point for latency-optimized server
 pub fn serve(
     addr: SocketAddrV4,
-    _runtime_hint: Duration,
+    runtime_hint: Duration,
     _path: PathBuf,
 ) -> Result<(), anyhow::Error> {
     use std::io::Write;
 
-    // Force flush after each write
+    let start_time = Instant::now();
     let mut stderr = std::io::stderr();
 
     writeln!(stderr, "=== KVonset Latency Server ===").unwrap();
     writeln!(stderr, "Listening on: {}", addr).unwrap();
+    writeln!(stderr, "Runtime hint: {:?}", runtime_hint).unwrap();
     writeln!(stderr, "Architecture: Dual epoll event loops with SO_REUSEPORT").unwrap();
     writeln!(stderr, "Store: Lock-free DashMap with 1024 keys").unwrap();
     stderr.flush().unwrap();
+
+    // Create shutdown flag shared across threads
+    let shutdown = Arc::new(AtomicBool::new(false));
 
     // Create shared key-value store
     let store: KvStore = Arc::new(DashMap::with_capacity(1024));
@@ -110,19 +112,30 @@ pub fn serve(
     writeln!(stderr, "Socket 2 created (fd={})", listen_fd2).unwrap();
     stderr.flush().unwrap();
 
+    // Spawn shutdown timer thread
+    let shutdown_timer = Arc::clone(&shutdown);
+    thread::spawn(move || {
+        thread::sleep(runtime_hint);
+        eprintln!("Runtime hint expired, signaling shutdown...");
+        shutdown_timer.store(true, Ordering::Relaxed);
+    });
+
     // Spawn two event loop threads, one per core
     let store1 = Arc::clone(&store);
     let store2 = Arc::clone(&store);
+    let shutdown1 = Arc::clone(&shutdown);
+    let shutdown2 = Arc::clone(&shutdown);
 
     writeln!(stderr, "Spawning event loop thread 1...").unwrap();
     stderr.flush().unwrap();
     let handle1 = thread::spawn(move || {
         writeln!(std::io::stderr(), "Thread 1: Starting event_loop").unwrap();
         std::io::stderr().flush().unwrap();
-        if let Err(e) = event_loop(listen_fd1, store1, 0) {
+        if let Err(e) = event_loop(listen_fd1, store1, 0, shutdown1) {
             writeln!(std::io::stderr(), "Event loop 1 error: {}", e).unwrap();
             std::io::stderr().flush().unwrap();
         }
+        writeln!(std::io::stderr(), "Thread 1: Exiting gracefully").unwrap();
     });
 
     writeln!(stderr, "Spawning event loop thread 2...").unwrap();
@@ -130,22 +143,27 @@ pub fn serve(
     let handle2 = thread::spawn(move || {
         writeln!(std::io::stderr(), "Thread 2: Starting event_loop").unwrap();
         std::io::stderr().flush().unwrap();
-        if let Err(e) = event_loop(listen_fd2, store2, 1) {
+        if let Err(e) = event_loop(listen_fd2, store2, 1, shutdown2) {
             writeln!(std::io::stderr(), "Event loop 2 error: {}", e).unwrap();
             std::io::stderr().flush().unwrap();
         }
+        writeln!(std::io::stderr(), "Thread 2: Exiting gracefully").unwrap();
     });
 
     // Give threads a moment to start
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(100));
 
     writeln!(stderr, "Both event loops started. Server is ready!").unwrap();
     writeln!(stderr, "=============================").unwrap();
     stderr.flush().unwrap();
 
-    // Wait for both threads (they run indefinitely)
+    // Wait for both threads to complete
     handle1.join().unwrap();
     handle2.join().unwrap();
+
+    let elapsed = start_time.elapsed();
+    writeln!(stderr, "Server shutdown after {:?}", elapsed).unwrap();
+    stderr.flush().unwrap();
 
     Ok(())
 }
@@ -188,10 +206,11 @@ fn create_listening_socket(addr: SocketAddrV4) -> Result<RawFd, anyhow::Error> {
 fn event_loop(
     listen_fd: RawFd,
     store: KvStore,
-    thread_id: usize,
+    core_id: usize,
+    shutdown: Arc<AtomicBool>,
 ) -> Result<(), anyhow::Error> {
-    // Note: CPU pinning removed for portability and to avoid permission issues
-    // With 2 threads on 2 cores, Linux scheduler naturally provides good locality
+    // Try to pin thread to specific CPU core (Linux only, gracefully falls back)
+    let _ = pin_to_core(core_id);
 
     // Create epoll instance
     let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
@@ -212,14 +231,19 @@ fn event_loop(
     // Event buffer
     let mut events = vec![EpollEvent::empty(); EPOLL_EVENTS_BATCH];
 
-    // Stats for debugging
+    // Stats for monitoring
     let mut total_accepted = 0u64;
     let mut total_closed = 0u64;
 
     loop {
-        // Wait for events with timeout to prevent deadlock and allow periodic stats
-        // 5 second timeout is long enough to be efficient, short enough to recover from issues
-        let timeout = EpollTimeout::from(5000u16); // 5000 milliseconds = 5 seconds
+        // Check shutdown flag
+        if shutdown.load(Ordering::Relaxed) {
+            eprintln!("Core {}: Shutdown signal received, exiting event loop", core_id);
+            break;
+        }
+
+        // Wait for events with 1 second timeout to check shutdown flag periodically
+        let timeout = EpollTimeout::from(1000u16); // 1 second
         let n = match epoll.wait(&mut events, timeout) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -229,7 +253,7 @@ fn event_loop(
             }
         };
 
-        // n == 0 means timeout - this is normal, just continue
+        // n == 0 means timeout - check shutdown flag and continue
         if n == 0 {
             continue;
         }
@@ -257,7 +281,7 @@ fn event_loop(
                         // Only log non-routine errors
                         let err_str = e.to_string();
                         if !err_str.contains("Connection closed") && !err_str.contains("Broken pipe") {
-                            eprintln!("Thread {}: Connection error (fd {}): {}", thread_id, fd, e);
+                            eprintln!("Core {}: Connection error (fd {}): {}", core_id, fd, e);
                         }
                         close_connection(fd, &epoll, &mut connections);
                         total_closed += 1;
@@ -268,10 +292,12 @@ fn event_loop(
 
         // Periodic stats (every ~10000 iterations)
         if total_accepted % 10000 == 0 && total_accepted > 0 {
-            eprintln!("Thread {}: accepted={}, closed={}, active={}",
-                     thread_id, total_accepted, total_closed, connections.len());
+            eprintln!("Core {}: accepted={}, closed={}, active={}",
+                     core_id, total_accepted, total_closed, connections.len());
         }
     }
+
+    Ok(())
 }
 
 /// Accept all pending connections
@@ -490,9 +516,9 @@ fn handle_connection(
         }
     }
 
-    // Only modify epoll if interest flags have changed
-    // With EPOLLET (no ONESHOT), FD stays armed - only modify when flags change
-    let new_flags = match &conn.state {
+    // Re-arm epoll for this connection
+    // No EPOLLONESHOT to avoid race condition between EAGAIN and re-arm
+    let flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
             EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
         }
@@ -501,22 +527,17 @@ fn handle_connection(
         }
     };
 
-    // Only call modify if flags actually changed
-    if new_flags != conn.current_flags {
-        let mut event = EpollEvent::new(new_flags, fd as u64);
+    let mut event = EpollEvent::new(flags, fd as u64);
 
-        let modify_result = unsafe {
-            let borrowed_fd = BorrowedFd::borrow_raw(fd);
-            epoll.modify(&borrowed_fd, &mut event)
-        };
+    // CRITICAL: If re-arming fails, close connection to avoid hang
+    let modify_result = unsafe {
+        let borrowed_fd = BorrowedFd::borrow_raw(fd);
+        epoll.modify(&borrowed_fd, &mut event)
+    };
 
-        if let Err(e) = modify_result {
-            eprintln!("Failed to modify epoll for fd {}: {} - closing connection", fd, e);
-            return Err(anyhow::anyhow!("Failed to modify epoll: {}", e));
-        }
-
-        // Update tracked flags
-        conn.current_flags = new_flags;
+    if let Err(e) = modify_result {
+        eprintln!("Failed to re-arm epoll for fd {}: {} - closing connection", fd, e);
+        return Err(anyhow::anyhow!("Failed to re-arm epoll: {}", e));
     }
 
     Ok(())
@@ -567,3 +588,35 @@ fn close_connection(
     connections.remove(&fd);
 }
 
+/// Pin current thread to a specific CPU core (Linux only)
+fn pin_to_core(core_id: usize) -> Result<(), anyhow::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        use libc::{cpu_set_t, sched_setaffinity, CPU_SET, CPU_ZERO};
+        use std::mem;
+
+        unsafe {
+            let mut cpu_set: cpu_set_t = mem::zeroed();
+            CPU_ZERO(&mut cpu_set);
+            CPU_SET(core_id, &mut cpu_set);
+
+            let result = sched_setaffinity(
+                0, // current thread
+                mem::size_of::<cpu_set_t>(),
+                &cpu_set,
+            );
+
+            if result != 0 {
+                return Err(anyhow::anyhow!("Failed to set CPU affinity"));
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // CPU pinning not available on non-Linux platforms
+        let _ = core_id; // Suppress unused warning
+    }
+
+    Ok(())
+}

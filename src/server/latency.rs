@@ -9,12 +9,12 @@
 
 use crate::protocol::{ClientRequest, ServerResponse};
 use dashmap::DashMap;
-use nix::sys::epoll::*;
+use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::socket::*;
 use nix::unistd::{close, read, write};
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
-use std::os::fd::{AsFd, BorrowedFd, RawFd};
+use std::os::fd::{BorrowedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -51,14 +51,12 @@ enum ConnState {
 
 /// Per-connection metadata
 struct Connection {
-    fd: RawFd,
     state: ConnState,
 }
 
 impl Connection {
-    fn new(fd: RawFd) -> Self {
+    fn new() -> Self {
         Self {
-            fd,
             state: ConnState::ReadingLength {
                 buf: [0; 4],
                 pos: 0,
@@ -153,19 +151,17 @@ fn event_loop(
     pin_to_core(core_id)?;
 
     // Create epoll instance
-    let epoll_fd = epoll_create1(EpollCreateFlags::EPOLL_CLOEXEC)?;
+    let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
 
     // Register listening socket for edge-triggered events
-    let mut listen_event = EpollEvent::new(
+    let listen_event = EpollEvent::new(
         EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
         listen_fd as u64,
     );
-    epoll_ctl(
-        epoll_fd,
-        EpollOp::EpollCtlAdd,
-        listen_fd,
-        Some(&mut listen_event),
-    )?;
+    unsafe {
+        let borrowed_fd = BorrowedFd::borrow_raw(listen_fd);
+        epoll.add(&borrowed_fd, listen_event)?;
+    }
 
     // Connection map to track state
     let mut connections: HashMap<RawFd, Connection> = HashMap::new();
@@ -175,7 +171,7 @@ fn event_loop(
 
     loop {
         // Wait for events
-        let n = match epoll_wait(epoll_fd, &mut events, -1) {
+        let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
@@ -188,18 +184,18 @@ fn event_loop(
 
             if fd == listen_fd {
                 // Accept new connections
-                accept_connections(listen_fd, epoll_fd, &mut connections)?;
+                accept_connections(listen_fd, &epoll, &mut connections)?;
             } else {
                 // Handle existing connection
                 if event_flags.contains(EpollFlags::EPOLLERR)
                     || event_flags.contains(EpollFlags::EPOLLHUP)
                 {
-                    close_connection(fd, epoll_fd, &mut connections);
+                    close_connection(fd, &epoll, &mut connections);
                 } else if event_flags.contains(EpollFlags::EPOLLIN)
                     || event_flags.contains(EpollFlags::EPOLLOUT)
                 {
-                    if let Err(_e) = handle_connection(fd, epoll_fd, &mut connections, &store) {
-                        close_connection(fd, epoll_fd, &mut connections);
+                    if let Err(_e) = handle_connection(fd, &epoll, &mut connections, &store) {
+                        close_connection(fd, &epoll, &mut connections);
                     }
                 }
             }
@@ -210,7 +206,7 @@ fn event_loop(
 /// Accept all pending connections
 fn accept_connections(
     listen_fd: RawFd,
-    epoll_fd: RawFd,
+    epoll: &Epoll,
     connections: &mut HashMap<RawFd, Connection>,
 ) -> Result<(), anyhow::Error> {
     loop {
@@ -225,14 +221,17 @@ fn accept_connections(
                 }
 
                 // Register with epoll
-                let mut event = EpollEvent::new(
+                let event = EpollEvent::new(
                     EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT,
                     conn_fd as u64,
                 );
-                epoll_ctl(epoll_fd, EpollOp::EpollCtlAdd, conn_fd, Some(&mut event))?;
+                unsafe {
+                    let borrowed_fd = BorrowedFd::borrow_raw(conn_fd);
+                    epoll.add(&borrowed_fd, event)?;
+                }
 
                 // Track connection
-                connections.insert(conn_fd, Connection::new(conn_fd));
+                connections.insert(conn_fd, Connection::new());
             }
             Err(nix::errno::Errno::EAGAIN) => {
                 // No more connections to accept (EAGAIN == EWOULDBLOCK on Linux)
@@ -250,7 +249,7 @@ fn accept_connections(
 /// Handle I/O for a connection based on its current state
 fn handle_connection(
     fd: RawFd,
-    epoll_fd: RawFd,
+    epoll: &Epoll,
     connections: &mut HashMap<RawFd, Connection>,
     store: &KvStore,
 ) -> Result<(), anyhow::Error> {
@@ -397,7 +396,10 @@ fn handle_connection(
     };
 
     let mut event = EpollEvent::new(flags, fd as u64);
-    epoll_ctl(epoll_fd, EpollOp::EpollCtlMod, fd, Some(&mut event))?;
+    unsafe {
+        let borrowed_fd = BorrowedFd::borrow_raw(fd);
+        epoll.modify(&borrowed_fd, &mut event)?;
+    }
 
     Ok(())
 }
@@ -431,11 +433,14 @@ fn process_request(request: ClientRequest, store: &KvStore) -> ServerResponse {
 /// Close a connection and clean up resources
 fn close_connection(
     fd: RawFd,
-    epoll_fd: RawFd,
+    epoll: &Epoll,
     connections: &mut HashMap<RawFd, Connection>,
 ) {
     // Remove from epoll
-    let _ = epoll_ctl(epoll_fd, EpollOp::EpollCtlDel, fd, None);
+    unsafe {
+        let borrowed_fd = BorrowedFd::borrow_raw(fd);
+        let _ = epoll.delete(&borrowed_fd);
+    }
 
     // Close socket
     let _ = close(fd);

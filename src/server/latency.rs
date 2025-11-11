@@ -294,9 +294,17 @@ fn accept_connections(
                     EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT,
                     conn_fd as u64,
                 );
-                unsafe {
+
+                // CRITICAL: Must close fd if epoll.add() fails to avoid fd leak
+                let add_result = unsafe {
                     let borrowed_fd = BorrowedFd::borrow_raw(conn_fd);
-                    epoll.add(&borrowed_fd, event)?;
+                    epoll.add(&borrowed_fd, event)
+                };
+
+                if let Err(e) = add_result {
+                    eprintln!("Failed to add connection to epoll: {}", e);
+                    let _ = close(conn_fd);
+                    continue;
                 }
 
                 // Track connection
@@ -307,9 +315,23 @@ fn accept_connections(
                 // No more connections to accept (EAGAIN == EWOULDBLOCK on Linux)
                 break;
             }
-            Err(e) => {
-                eprintln!("Accept error: {}", e);
+            Err(nix::errno::Errno::EINTR) => {
+                // Interrupted by signal, retry immediately
+                continue;
+            }
+            Err(nix::errno::Errno::ECONNABORTED) => {
+                // Connection aborted before accept, not fatal
+                continue;
+            }
+            Err(nix::errno::Errno::EMFILE) | Err(nix::errno::Errno::ENFILE) => {
+                // Out of file descriptors - serious but not fatal
+                eprintln!("Warning: Out of file descriptors (accept failed)");
                 break;
+            }
+            Err(e) => {
+                // Unexpected error - log but try to continue accepting
+                eprintln!("Accept error: {} - attempting to continue", e);
+                continue;
             }
         }
     }
@@ -446,7 +468,9 @@ fn handle_connection(
                         buf: [0; 4],
                         pos: 0,
                     };
-                    break;
+                    // CRITICAL: Continue to drain any pending reads (edge-triggered epoll)
+                    // Client may have sent next request while we were writing response
+                    continue;
                 } else {
                     // Need to write more
                     continue;
@@ -466,9 +490,16 @@ fn handle_connection(
     };
 
     let mut event = EpollEvent::new(flags, fd as u64);
-    unsafe {
+
+    // CRITICAL: If re-arming fails, close connection to avoid hang
+    let modify_result = unsafe {
         let borrowed_fd = BorrowedFd::borrow_raw(fd);
-        epoll.modify(&borrowed_fd, &mut event)?;
+        epoll.modify(&borrowed_fd, &mut event)
+    };
+
+    if let Err(e) = modify_result {
+        eprintln!("Failed to re-arm epoll for fd {}: {} - closing connection", fd, e);
+        return Err(anyhow::anyhow!("Failed to re-arm epoll: {}", e));
     }
 
     Ok(())

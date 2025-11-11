@@ -14,12 +14,37 @@ use nix::sys::socket::*;
 use nix::unistd::{close, read, write};
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{BorrowedFd, RawFd, AsRawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+// TCP_QUICKACK socket option constants (Linux-specific)
+const TCP_QUICKACK: libc::c_int = 12;
+const IPPROTO_TCP: libc::c_int = 6;
+
+/// Set TCP_QUICKACK socket option using raw syscall
+/// This disables delayed ACK to reduce latency
+#[inline]
+fn set_tcp_quickack<F: AsRawFd>(fd: &F, enable: bool) -> Result<(), std::io::Error> {
+    let value: libc::c_int = if enable { 1 } else { 0 };
+    let ret = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            IPPROTO_TCP,
+            TCP_QUICKACK,
+            &value as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
 
 // Constants for tuning
 const EPOLL_EVENTS_BATCH: usize = 128;
@@ -248,6 +273,7 @@ fn create_listening_socket(addr: SocketAddrV4) -> Result<RawFd, anyhow::Error> {
     setsockopt(&owned_fd, sockopt::ReuseAddr, &true)?;
     setsockopt(&owned_fd, sockopt::ReusePort, &true)?;
     setsockopt(&owned_fd, sockopt::TcpNoDelay, &true)?;
+    set_tcp_quickack(&owned_fd, true)?;  // Disable delayed ACK
     setsockopt(&owned_fd, sockopt::RcvBuf, &SOCKET_RCVBUF)?;
     setsockopt(&owned_fd, sockopt::SndBuf, &SOCKET_SNDBUF)?;
 
@@ -377,6 +403,9 @@ fn accept_connections(
                     if let Err(e) = setsockopt(&borrowed_fd, sockopt::TcpNoDelay, &true) {
                         eprintln!("Warning: Failed to set TCP_NODELAY: {}", e);
                     }
+                    if let Err(e) = set_tcp_quickack(&borrowed_fd, true) {
+                        eprintln!("Warning: Failed to set TCP_QUICKACK: {}", e);
+                    }
                     if let Err(e) = setsockopt(&borrowed_fd, sockopt::RcvBuf, &SOCKET_RCVBUF) {
                         eprintln!("Warning: Failed to set RCVBUF: {}", e);
                     }
@@ -469,6 +498,12 @@ fn handle_connection(
                     break; // EAGAIN/EWOULDBLOCK
                 }
 
+                // Re-enable TCP_QUICKACK after successful read (kernel clears it after recv)
+                unsafe {
+                    let borrowed_fd = BorrowedFd::borrow_raw(fd);
+                    let _ = set_tcp_quickack(&borrowed_fd, true);
+                }
+
                 *pos += n;
                 if *pos == 4 {
                     // Complete length received
@@ -511,6 +546,12 @@ fn handle_connection(
 
                 if n == 0 {
                     break; // EAGAIN/EWOULDBLOCK
+                }
+
+                // Re-enable TCP_QUICKACK after successful read (kernel clears it after recv)
+                unsafe {
+                    let borrowed_fd = BorrowedFd::borrow_raw(fd);
+                    let _ = set_tcp_quickack(&borrowed_fd, true);
                 }
 
                 *pos += n;

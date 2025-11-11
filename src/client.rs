@@ -13,12 +13,16 @@ use std::{
     io::{Read, Write},
     net::{SocketAddrV4, TcpStream},
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc, Arc,
     },
     thread,
     time::Duration,
 };
+
+/// Global counters for tracking offered vs achieved load (in keys, not requests)
+static OFFERED_KEYS: AtomicU64 = AtomicU64::new(0);
+static ACHIEVED_KEYS: AtomicU64 = AtomicU64::new(0);
 
 /// Results for the whole experiment.
 pub struct ExperimentStats {
@@ -27,6 +31,10 @@ pub struct ExperimentStats {
     /// The peak number of concurrent connections at a time.
     pub max_concurrent_conns: usize,
     pub runtime: Duration,
+    /// Total keys offered (attempted)
+    pub offered_keys: u64,
+    /// Total keys achieved (successfully completed)
+    pub achieved_keys: u64,
 }
 
 pub struct ConnStats {
@@ -65,6 +73,14 @@ fn do_one_request(
     req: ClientRequest,
     buf: &mut Vec<u8>,
 ) -> Result<ServerResponse, anyhow::Error> {
+    // Count keys in the request (offered load)
+    let offered_keys = match &req {
+        ClientRequest::Ping => 0,
+        ClientRequest::Mput(pairs) => pairs.len() as u64,
+        ClientRequest::Mget(keys) => keys.len() as u64,
+    };
+    OFFERED_KEYS.fetch_add(offered_keys, SeqCst);
+
     // Serialize the request into the buffer
     req.serialize_into(&mut *buf)?;
 
@@ -85,6 +101,15 @@ fn do_one_request(
 
     // Deserialize and return the response
     let response = ServerResponse::deserialize(buf)?;
+
+    // Count keys in the response (achieved load)
+    let achieved_keys = match &response {
+        ServerResponse::Ping => 0,
+        ServerResponse::MputOk(count) => *count as u64,
+        ServerResponse::Mget(pairs) => pairs.len() as u64,
+    };
+    ACHIEVED_KEYS.fetch_add(achieved_keys, SeqCst);
+
     Ok(response)
 }
 
@@ -202,10 +227,16 @@ pub fn partially_open_loop(
         conn.requests = requests;
     }
 
+    // Read the final offered/achieved key counts
+    let offered = OFFERED_KEYS.load(SeqCst);
+    let achieved = ACHIEVED_KEYS.load(SeqCst);
+
     Ok(ExperimentStats {
         conns,
         max_concurrent_conns: max_clients,
         runtime: end_duration,
+        offered_keys: offered,
+        achieved_keys: achieved,
     })
 }
 

@@ -59,6 +59,8 @@ fn output_client_stats(
         mut conns,
         max_concurrent_conns,
         runtime,
+        offered_keys,
+        achieved_keys,
     }: ExperimentStats,
     attempted_runtime: Duration,
     attempted_arrival: Duration,
@@ -205,6 +207,26 @@ fn output_client_stats(
 
     println!("p50 request latency: {:?}", medians[medians.len() / 2]);
     println!("p99 request latency: {:?}", p99s[p99s.len() / 2]);
+
+    // Display offered vs achieved load statistics (in keys/second)
+    println!("\n=== Offered vs Achieved Load (Keys) ===");
+    println!("Offered keys:  {}", offered_keys);
+    println!("Achieved keys: {}", achieved_keys);
+    println!("Offered keys/sec:  {:.2}", offered_keys as f64 / runtime.as_secs_f64());
+    println!("Achieved keys/sec: {:.2}", achieved_keys as f64 / runtime.as_secs_f64());
+
+    let achieved_pct = if offered_keys > 0 {
+        (achieved_keys as f64 / offered_keys as f64) * 100.0
+    } else {
+        0.0
+    };
+    println!("Achieved %: {:.2}%", achieved_pct);
+
+    if achieved_pct >= 99.9 {
+        println!("✓ SUCCESS: Achieved ≥ 99.9% of offered load");
+    } else {
+        println!("✗ FAILED: Achieved < 99.9% of offered load (target: ≥99.9%)");
+    }
 
     Ok(())
 }

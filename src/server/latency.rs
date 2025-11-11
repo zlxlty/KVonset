@@ -72,10 +72,16 @@ pub fn serve(
     _runtime_hint: Duration,
     _path: PathBuf,
 ) -> Result<(), anyhow::Error> {
-    eprintln!("=== KVonset Latency Server ===");
-    eprintln!("Listening on: {}", addr);
-    eprintln!("Architecture: Dual epoll event loops with SO_REUSEPORT");
-    eprintln!("Store: Lock-free DashMap with 1024 keys");
+    use std::io::Write;
+
+    // Force flush after each write
+    let mut stderr = std::io::stderr();
+
+    writeln!(stderr, "=== KVonset Latency Server ===").unwrap();
+    writeln!(stderr, "Listening on: {}", addr).unwrap();
+    writeln!(stderr, "Architecture: Dual epoll event loops with SO_REUSEPORT").unwrap();
+    writeln!(stderr, "Store: Lock-free DashMap with 1024 keys").unwrap();
+    stderr.flush().unwrap();
 
     // Create shared key-value store
     let store: KvStore = Arc::new(DashMap::with_capacity(1024));
@@ -85,33 +91,54 @@ pub fn serve(
     for key in 0..1024u16 {
         store.insert(key, [0u8; 8]);
     }
-    eprintln!("Store initialized with 1024 keys");
+    writeln!(stderr, "Store initialized with 1024 keys").unwrap();
+    stderr.flush().unwrap();
 
     // Create two listening sockets with SO_REUSEPORT for load balancing
+    writeln!(stderr, "Creating listening socket 1...").unwrap();
+    stderr.flush().unwrap();
     let listen_fd1 = create_listening_socket(addr)?;
+    writeln!(stderr, "Socket 1 created (fd={})", listen_fd1).unwrap();
+    stderr.flush().unwrap();
+
+    writeln!(stderr, "Creating listening socket 2...").unwrap();
+    stderr.flush().unwrap();
     let listen_fd2 = create_listening_socket(addr)?;
-    eprintln!("Created 2 listening sockets with SO_REUSEPORT");
+    writeln!(stderr, "Socket 2 created (fd={})", listen_fd2).unwrap();
+    stderr.flush().unwrap();
 
     // Spawn two event loop threads, one per core
     let store1 = Arc::clone(&store);
     let store2 = Arc::clone(&store);
 
-    eprintln!("Starting event loop thread 1 (target: core 0)...");
+    writeln!(stderr, "Spawning event loop thread 1 (target: core 0)...").unwrap();
+    stderr.flush().unwrap();
     let handle1 = thread::spawn(move || {
+        writeln!(std::io::stderr(), "Thread 1: Starting event_loop").unwrap();
+        std::io::stderr().flush().unwrap();
         if let Err(e) = event_loop(listen_fd1, store1, 0) {
-            eprintln!("Event loop 1 error: {}", e);
+            writeln!(std::io::stderr(), "Event loop 1 error: {}", e).unwrap();
+            std::io::stderr().flush().unwrap();
         }
     });
 
-    eprintln!("Starting event loop thread 2 (target: core 1)...");
+    writeln!(stderr, "Spawning event loop thread 2 (target: core 1)...").unwrap();
+    stderr.flush().unwrap();
     let handle2 = thread::spawn(move || {
+        writeln!(std::io::stderr(), "Thread 2: Starting event_loop").unwrap();
+        std::io::stderr().flush().unwrap();
         if let Err(e) = event_loop(listen_fd2, store2, 1) {
-            eprintln!("Event loop 2 error: {}", e);
+            writeln!(std::io::stderr(), "Event loop 2 error: {}", e).unwrap();
+            std::io::stderr().flush().unwrap();
         }
     });
 
-    eprintln!("Both event loops started. Server is ready!");
-    eprintln!("=============================\n");
+    // Give threads a moment to start
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    writeln!(stderr, "Both event loops started. Server is ready!").unwrap();
+    writeln!(stderr, "=============================").unwrap();
+    stderr.flush().unwrap();
 
     // Wait for both threads (they run indefinitely)
     handle1.join().unwrap();

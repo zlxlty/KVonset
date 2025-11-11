@@ -214,8 +214,10 @@ fn event_loop(
     let mut total_closed = 0u64;
 
     loop {
-        // Wait for events with timeout to allow periodic stats
-        let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
+        // Wait for events with timeout to prevent deadlock and allow periodic stats
+        // 5 second timeout is long enough to be efficient, short enough to recover from issues
+        let timeout = EpollTimeout::try_from(5000).unwrap_or(EpollTimeout::ZERO);
+        let n = match epoll.wait(&mut events, timeout) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
             Err(e) => {
@@ -223,6 +225,11 @@ fn event_loop(
                 return Err(e.into());
             }
         };
+
+        // n == 0 means timeout - this is normal, just continue
+        if n == 0 {
+            continue;
+        }
 
         for i in 0..n {
             let event = &events[i];
@@ -290,8 +297,10 @@ fn accept_connections(
                 }
 
                 // Register with epoll
+                // Note: Using EPOLLET (edge-triggered) WITHOUT EPOLLONESHOT
+                // ONESHOT + ET creates race condition where events are lost
                 let event = EpollEvent::new(
-                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT,
+                    EpollFlags::EPOLLIN | EpollFlags::EPOLLET,
                     conn_fd as u64,
                 );
 
@@ -480,12 +489,13 @@ fn handle_connection(
     }
 
     // Re-arm epoll for this connection
+    // Note: No EPOLLONESHOT - we handle spurious events with state machine
     let flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
         }
         _ => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLET | EpollFlags::EPOLLONESHOT
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLET
         }
     };
 

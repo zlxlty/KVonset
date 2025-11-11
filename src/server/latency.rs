@@ -527,8 +527,9 @@ fn handle_connection(
         }
     }
 
-    // Re-arm epoll for this connection only if flags changed
-    // No EPOLLONESHOT to avoid race condition between EAGAIN and re-arm
+    // Re-arm epoll for this connection
+    // CRITICAL: Always call modify() even if flags haven't changed, as edge-triggered
+    // epoll may need explicit re-arm to catch subsequent events
     let desired_flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
             EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
@@ -538,24 +539,21 @@ fn handle_connection(
         }
     };
 
-    // Only call epoll.modify() if flags actually changed
-    if conn.epoll_flags != desired_flags {
-        let mut event = EpollEvent::new(desired_flags, fd as u64);
+    let mut event = EpollEvent::new(desired_flags, fd as u64);
 
-        // CRITICAL: If modifying fails, close connection to avoid hang
-        let modify_result = unsafe {
-            let borrowed_fd = BorrowedFd::borrow_raw(fd);
-            epoll.modify(&borrowed_fd, &mut event)
-        };
+    // CRITICAL: If modifying fails, close connection to avoid hang
+    let modify_result = unsafe {
+        let borrowed_fd = BorrowedFd::borrow_raw(fd);
+        epoll.modify(&borrowed_fd, &mut event)
+    };
 
-        if let Err(e) = modify_result {
-            eprintln!("Failed to modify epoll for fd {}: {} - closing connection", fd, e);
-            return Err(anyhow::anyhow!("Failed to modify epoll: {}", e));
-        }
-
-        // Update tracked flags
-        conn.epoll_flags = desired_flags;
+    if let Err(e) = modify_result {
+        eprintln!("Failed to modify epoll for fd {}: {} - closing connection", fd, e);
+        return Err(anyhow::anyhow!("Failed to modify epoll: {}", e));
     }
+
+    // Update tracked flags for debugging
+    conn.epoll_flags = desired_flags;
 
     Ok(())
 }

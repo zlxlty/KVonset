@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::net::SocketAddrV4;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,8 +28,50 @@ const LISTEN_BACKLOG: usize = 1024;
 const SOCKET_RCVBUF: usize = 32768;  // 16KB (was 32KB)
 const SOCKET_SNDBUF: usize = 32768;  // 16KB (was 32KB)
 
-/// Shared key-value store using lock-free DashMap
-type KvStore = Arc<DashMap<u16, [u8; 8]>>;
+// Hot key optimization: top 128 keys are stored in lock-free atomic array
+// This covers ~80% of accesses with Zipfian(1024, 1) distribution
+const HOT_KEY_COUNT: usize = 128;
+
+/// Lock-free storage for hot keys (keys 0-127)
+/// Uses atomic u64 to store 8-byte values without locking
+struct HotKeyStore {
+    values: [AtomicU64; HOT_KEY_COUNT],
+}
+
+impl HotKeyStore {
+    fn new() -> Self {
+        // Create array of atomic zeros
+        const ATOMIC_ZERO: AtomicU64 = AtomicU64::new(0);
+        Self {
+            values: [ATOMIC_ZERO; HOT_KEY_COUNT],
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, key: u16) -> Option<[u8; 8]> {
+        if (key as usize) < HOT_KEY_COUNT {
+            let val = self.values[key as usize].load(Ordering::Acquire);
+            Some(val.to_be_bytes())
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn put(&self, key: u16, value: [u8; 8]) {
+        if (key as usize) < HOT_KEY_COUNT {
+            let val = u64::from_be_bytes(value);
+            self.values[key as usize].store(val, Ordering::Release);
+        }
+    }
+}
+
+/// Shared key-value store: hot keys in lock-free array, cold keys in DashMap
+#[derive(Clone)]
+struct KvStore {
+    hot_keys: Arc<HotKeyStore>,
+    cold_keys: Arc<DashMap<u16, [u8; 8]>>,
+}
 
 /// Connection state machine for handling partial I/O
 enum ConnState {
@@ -46,6 +88,7 @@ enum ConnState {
     /// Writing the response (buffer stored in Connection.write_buf)
     WritingResponse {
         pos: usize,
+        need_epollout: bool,  // True if write() returned EAGAIN
     },
 }
 
@@ -65,7 +108,7 @@ impl Connection {
                 pos: 0,
             },
             read_buf: Vec::with_capacity(1024),   // Pre-allocate for typical request
-            write_buf: Vec::with_capacity(2048),  // Pre-allocate for typical response
+            write_buf: Vec::with_capacity(4096),  // 4KB to avoid realloc for large Mget responses
             epoll_flags: EpollFlags::EPOLLIN | EpollFlags::EPOLLET,  // Initial flags
         }
     }
@@ -86,21 +129,34 @@ pub fn serve(
     writeln!(stderr, "Listening on: {}", addr).unwrap();
     writeln!(stderr, "Runtime hint: {:?}", runtime_hint).unwrap();
     writeln!(stderr, "Architecture: Dual epoll event loops with SO_REUSEPORT").unwrap();
-    writeln!(stderr, "Store: Lock-free DashMap with 1024 keys").unwrap();
+    writeln!(stderr, "Store: Hot key cache (128 keys) + DashMap (896 keys)").unwrap();
     stderr.flush().unwrap();
 
     // Create shutdown flag shared across threads
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    // Create shared key-value store
-    let store: KvStore = Arc::new(DashMap::with_capacity(1024));
+    // Create shared key-value store with hot key optimization
+    let hot_keys = Arc::new(HotKeyStore::new());
+    let cold_keys = Arc::new(DashMap::with_capacity(1024));
 
     // Pre-populate store with 1024 entries (keys 0-1023) with zero values
-    // This ensures all keys exist for the workload
+    // Keys 0-127 go to hot_keys (lock-free atomic array)
+    // Keys 128-1023 go to cold_keys (DashMap)
     for key in 0..1024u16 {
-        store.insert(key, [0u8; 8]);
+        if (key as usize) < HOT_KEY_COUNT {
+            hot_keys.put(key, [0u8; 8]);
+        } else {
+            cold_keys.insert(key, [0u8; 8]);
+        }
     }
-    writeln!(stderr, "Store initialized with 1024 keys").unwrap();
+
+    let store = KvStore {
+        hot_keys: hot_keys.clone(),
+        cold_keys: cold_keys.clone(),
+    };
+
+    writeln!(stderr, "Store initialized: {} hot keys (lock-free), {} cold keys (DashMap)",
+             HOT_KEY_COUNT, 1024 - HOT_KEY_COUNT).unwrap();
     stderr.flush().unwrap();
 
     // Create two listening sockets with SO_REUSEPORT for load balancing
@@ -125,8 +181,8 @@ pub fn serve(
     });
 
     // Spawn two event loop threads, one per core
-    let store1 = Arc::clone(&store);
-    let store2 = Arc::clone(&store);
+    let store1 = store.clone();
+    let store2 = store.clone();
     let shutdown1 = Arc::clone(&shutdown);
     let shutdown2 = Arc::clone(&shutdown);
 
@@ -476,6 +532,7 @@ fn handle_connection(
 
                     conn.state = ConnState::WritingResponse {
                         pos: 0,
+                        need_epollout: false,  // Try write immediately, set true if EAGAIN
                     };
                     continue;
                 } else {
@@ -484,65 +541,73 @@ fn handle_connection(
                 }
             }
 
-            ConnState::WritingResponse { pos } => {
+            ConnState::WritingResponse { pos, need_epollout } => {
                 // Write response from conn.write_buf
-                // Loop aggressively until write completes or would block
-                loop {
-                    let n = unsafe {
-                        let borrowed_fd = BorrowedFd::borrow_raw(fd);
-                        match write(&borrowed_fd, &conn.write_buf[*pos..]) {
-                            Ok(n) => n,
-                            Err(nix::errno::Errno::EAGAIN) => {
-                                0 // EAGAIN == EWOULDBLOCK on Linux
-                            }
-                            Err(nix::errno::Errno::EINTR) => {
-                                continue; // Retry write immediately
-                            }
-                            Err(nix::errno::Errno::EPIPE) => {
-                                return Err(anyhow::anyhow!("Broken pipe"));
-                            }
-                            Err(e) => return Err(e.into()),
+                let n = unsafe {
+                    let borrowed_fd = BorrowedFd::borrow_raw(fd);
+                    match write(&borrowed_fd, &conn.write_buf[*pos..]) {
+                        Ok(n) => n,
+                        Err(nix::errno::Errno::EAGAIN) => {
+                            // Socket not writable - need to wait for EPOLLOUT
+                            *need_epollout = true;
+                            0
                         }
-                    };
-
-                    if n == 0 {
-                        // EAGAIN - can't write more right now
-                        break; // Exit inner write loop, stay in WritingResponse state
+                        Err(nix::errno::Errno::EINTR) => {
+                            continue;
+                        }
+                        Err(nix::errno::Errno::EPIPE) => {
+                            return Err(anyhow::anyhow!("Broken pipe"));
+                        }
+                        Err(e) => return Err(e.into()),
                     }
+                };
 
-                    *pos += n;
-                    if *pos == conn.write_buf.len() {
-                        // Complete response sent - reset state
-                        // write_buf remains in conn for reuse
-                        conn.state = ConnState::ReadingLength {
-                            buf: [0; 4],
-                            pos: 0,
-                        };
-                        // Break out of write loop, continue to outer loop to drain reads
-                        break;
-                    }
-                    // Continue writing in tight loop
+                if n == 0 {
+                    break; // EAGAIN - will register EPOLLOUT and wait
                 }
 
-                // If write completed, continue to drain reads
-                // If write blocked, exit handle_connection and wait for next event
-                if matches!(conn.state, ConnState::ReadingLength { .. }) {
-                    // Write completed - continue to drain any pending reads
+                // Made progress - clear need_epollout flag
+                *need_epollout = false;
+                *pos += n;
+
+                if *pos == conn.write_buf.len() {
+                    // Complete response sent - reset state
+                    // write_buf remains in conn for reuse
+                    conn.state = ConnState::ReadingLength {
+                        buf: [0; 4],
+                        pos: 0,
+                    };
+
+                    // CRITICAL: Continue to drain any pending reads (edge-triggered epoll)
+                    // Client may have sent next request while we were writing response
                     continue;
                 } else {
-                    // Write blocked - return to epoll_wait
-                    break;
+                    // Need to write more - continue trying
+                    continue;
                 }
             }
         }
     }
 
     // Re-arm epoll for this connection
-    // CRITICAL: Always use EPOLLIN only (never EPOLLOUT) to avoid edge-triggered event loss
-    // When registered for both EPOLLIN and EPOLLOUT, if data arrives while waiting for
-    // EPOLLOUT, the EPOLLIN edge can be lost, causing 40ms stalls on subsequent requests.
-    let flags = EpollFlags::EPOLLIN | EpollFlags::EPOLLET;
-    let mut event = EpollEvent::new(flags, fd as u64);
+    // CRITICAL: Always call modify() even if flags haven't changed, as edge-triggered
+    // epoll may need explicit re-arm to catch subsequent events
+    let desired_flags = match &conn.state {
+        ConnState::WritingResponse { need_epollout, .. } => {
+            // Only register EPOLLOUT if we actually hit EAGAIN on write
+            // Most writes complete immediately, so this avoids unnecessary event overhead
+            if *need_epollout {
+                EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
+            } else {
+                EpollFlags::EPOLLIN | EpollFlags::EPOLLET
+            }
+        }
+        _ => {
+            EpollFlags::EPOLLIN | EpollFlags::EPOLLET
+        }
+    };
+
+    let mut event = EpollEvent::new(desired_flags, fd as u64);
 
     // CRITICAL: If modifying fails, close connection to avoid hang
     let modify_result = unsafe {
@@ -556,7 +621,7 @@ fn handle_connection(
     }
 
     // Update tracked flags for debugging
-    conn.epoll_flags = flags;
+    conn.epoll_flags = desired_flags;
 
     Ok(())
 }
@@ -569,7 +634,13 @@ fn process_request(request: ClientRequest, store: &KvStore) -> ServerResponse {
         ClientRequest::Mput(pairs) => {
             let count = pairs.len() as u16;
             for (key, value) in pairs {
-                store.insert(key, value);
+                // Write-through: update both hot_keys and cold_keys for consistency
+                if (key as usize) < HOT_KEY_COUNT {
+                    store.hot_keys.put(key, value);
+                    store.cold_keys.insert(key, value);  // Keep in sync
+                } else {
+                    store.cold_keys.insert(key, value);
+                }
             }
             ServerResponse::MputOk(count)
         }
@@ -578,7 +649,13 @@ fn process_request(request: ClientRequest, store: &KvStore) -> ServerResponse {
             let results = keys
                 .into_iter()
                 .map(|key| {
-                    let value = store.get(&key).map(|v| *v);
+                    // Fast path: lock-free atomic load for hot keys
+                    let value = if let Some(val) = store.hot_keys.get(key) {
+                        Some(val)
+                    } else {
+                        // Slow path: DashMap lookup for cold keys
+                        store.cold_keys.get(&key).map(|v| *v)
+                    };
                     (key, value)
                 })
                 .collect();

@@ -486,60 +486,63 @@ fn handle_connection(
 
             ConnState::WritingResponse { pos } => {
                 // Write response from conn.write_buf
-                let n = unsafe {
-                    let borrowed_fd = BorrowedFd::borrow_raw(fd);
-                    match write(&borrowed_fd, &conn.write_buf[*pos..]) {
-                        Ok(n) => n,
-                        Err(nix::errno::Errno::EAGAIN) => {
-                            0 // EAGAIN == EWOULDBLOCK on Linux
+                // Loop aggressively until write completes or would block
+                loop {
+                    let n = unsafe {
+                        let borrowed_fd = BorrowedFd::borrow_raw(fd);
+                        match write(&borrowed_fd, &conn.write_buf[*pos..]) {
+                            Ok(n) => n,
+                            Err(nix::errno::Errno::EAGAIN) => {
+                                0 // EAGAIN == EWOULDBLOCK on Linux
+                            }
+                            Err(nix::errno::Errno::EINTR) => {
+                                continue; // Retry write immediately
+                            }
+                            Err(nix::errno::Errno::EPIPE) => {
+                                return Err(anyhow::anyhow!("Broken pipe"));
+                            }
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(nix::errno::Errno::EINTR) => {
-                            continue;
-                        }
-                        Err(nix::errno::Errno::EPIPE) => {
-                            return Err(anyhow::anyhow!("Broken pipe"));
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
-
-                if n == 0 {
-                    break; // EAGAIN/EWOULDBLOCK
-                }
-
-                *pos += n;
-                if *pos == conn.write_buf.len() {
-                    // Complete response sent - reset state
-                    // write_buf remains in conn for reuse
-                    conn.state = ConnState::ReadingLength {
-                        buf: [0; 4],
-                        pos: 0,
                     };
 
-                    // CRITICAL: Continue to drain any pending reads (edge-triggered epoll)
-                    // Client may have sent next request while we were writing response
+                    if n == 0 {
+                        // EAGAIN - can't write more right now
+                        break; // Exit inner write loop, stay in WritingResponse state
+                    }
+
+                    *pos += n;
+                    if *pos == conn.write_buf.len() {
+                        // Complete response sent - reset state
+                        // write_buf remains in conn for reuse
+                        conn.state = ConnState::ReadingLength {
+                            buf: [0; 4],
+                            pos: 0,
+                        };
+                        // Break out of write loop, continue to outer loop to drain reads
+                        break;
+                    }
+                    // Continue writing in tight loop
+                }
+
+                // If write completed, continue to drain reads
+                // If write blocked, exit handle_connection and wait for next event
+                if matches!(conn.state, ConnState::ReadingLength { .. }) {
+                    // Write completed - continue to drain any pending reads
                     continue;
                 } else {
-                    // Need to write more
-                    continue;
+                    // Write blocked - return to epoll_wait
+                    break;
                 }
             }
         }
     }
 
     // Re-arm epoll for this connection
-    // CRITICAL: Always call modify() even if flags haven't changed, as edge-triggered
-    // epoll may need explicit re-arm to catch subsequent events
-    let desired_flags = match &conn.state {
-        ConnState::WritingResponse { .. } => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
-        }
-        _ => {
-            EpollFlags::EPOLLIN | EpollFlags::EPOLLET
-        }
-    };
-
-    let mut event = EpollEvent::new(desired_flags, fd as u64);
+    // CRITICAL: Always use EPOLLIN only (never EPOLLOUT) to avoid edge-triggered event loss
+    // When registered for both EPOLLIN and EPOLLOUT, if data arrives while waiting for
+    // EPOLLOUT, the EPOLLIN edge can be lost, causing 40ms stalls on subsequent requests.
+    let flags = EpollFlags::EPOLLIN | EpollFlags::EPOLLET;
+    let mut event = EpollEvent::new(flags, fd as u64);
 
     // CRITICAL: If modifying fails, close connection to avoid hang
     let modify_result = unsafe {
@@ -553,7 +556,7 @@ fn handle_connection(
     }
 
     // Update tracked flags for debugging
-    conn.epoll_flags = desired_flags;
+    conn.epoll_flags = flags;
 
     Ok(())
 }

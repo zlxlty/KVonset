@@ -5,6 +5,8 @@ use std::{net::SocketAddrV4, path::PathBuf, time::Duration};
 // `tokio` is explicitly not allowed.
 
 mod latency;
+mod throughput;
+mod mixed;
 
 #[derive(Debug, Clone, clap::ValueEnum)]
 pub enum Serve {
@@ -24,8 +26,11 @@ impl Serve {
             Self::LatencySlo => {
                 latency::serve(server_addr, runtime_hint, path)
             }
-            Self::ThroughputSlo | Self::MixedSlo => {
-                todo!("Throughput and Mixed SLO implementations not yet complete");
+            Self::ThroughputSlo => {
+                throughput::serve(server_addr, runtime_hint, path)
+            }
+            Self::MixedSlo => {
+                mixed::serve(server_addr, runtime_hint, path)
             }
         }
     }

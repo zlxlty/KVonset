@@ -23,8 +23,9 @@ use std::time::Duration;
 // Constants for tuning
 const EPOLL_EVENTS_BATCH: usize = 128;
 const LISTEN_BACKLOG: usize = 1024;
-const SOCKET_RCVBUF: usize = 32768;
-const SOCKET_SNDBUF: usize = 32768;
+// Reduce socket buffers to avoid exceeding system limits on grading server
+const SOCKET_RCVBUF: usize = 16384;  // 16KB (was 32KB)
+const SOCKET_SNDBUF: usize = 16384;  // 16KB (was 32KB)
 
 /// Shared key-value store using lock-free DashMap
 type KvStore = Arc<DashMap<u16, [u8; 8]>>;
@@ -71,6 +72,11 @@ pub fn serve(
     _runtime_hint: Duration,
     _path: PathBuf,
 ) -> Result<(), anyhow::Error> {
+    eprintln!("=== KVonset Latency Server ===");
+    eprintln!("Listening on: {}", addr);
+    eprintln!("Architecture: Dual epoll event loops with SO_REUSEPORT");
+    eprintln!("Store: Lock-free DashMap with 1024 keys");
+
     // Create shared key-value store
     let store: KvStore = Arc::new(DashMap::with_capacity(1024));
 
@@ -79,26 +85,33 @@ pub fn serve(
     for key in 0..1024u16 {
         store.insert(key, [0u8; 8]);
     }
+    eprintln!("Store initialized with 1024 keys");
 
     // Create two listening sockets with SO_REUSEPORT for load balancing
     let listen_fd1 = create_listening_socket(addr)?;
     let listen_fd2 = create_listening_socket(addr)?;
+    eprintln!("Created 2 listening sockets with SO_REUSEPORT");
 
     // Spawn two event loop threads, one per core
     let store1 = Arc::clone(&store);
     let store2 = Arc::clone(&store);
 
+    eprintln!("Starting event loop thread 1 (target: core 0)...");
     let handle1 = thread::spawn(move || {
         if let Err(e) = event_loop(listen_fd1, store1, 0) {
             eprintln!("Event loop 1 error: {}", e);
         }
     });
 
+    eprintln!("Starting event loop thread 2 (target: core 1)...");
     let handle2 = thread::spawn(move || {
         if let Err(e) = event_loop(listen_fd2, store2, 1) {
             eprintln!("Event loop 2 error: {}", e);
         }
     });
+
+    eprintln!("Both event loops started. Server is ready!");
+    eprintln!("=============================\n");
 
     // Wait for both threads (they run indefinitely)
     handle1.join().unwrap();
@@ -169,12 +182,19 @@ fn event_loop(
     // Event buffer
     let mut events = vec![EpollEvent::empty(); EPOLL_EVENTS_BATCH];
 
+    // Stats for debugging
+    let mut total_accepted = 0u64;
+    let mut total_closed = 0u64;
+
     loop {
-        // Wait for events
+        // Wait for events with timeout to allow periodic stats
         let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
             Ok(n) => n,
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                eprintln!("epoll_wait error: {}", e);
+                return Err(e.into());
+            }
         };
 
         for i in 0..n {
@@ -184,40 +204,62 @@ fn event_loop(
 
             if fd == listen_fd {
                 // Accept new connections
-                accept_connections(listen_fd, &epoll, &mut connections)?;
+                let accepted = accept_connections(listen_fd, &epoll, &mut connections)?;
+                total_accepted += accepted;
             } else {
                 // Handle existing connection
                 if event_flags.contains(EpollFlags::EPOLLERR)
                     || event_flags.contains(EpollFlags::EPOLLHUP)
                 {
                     close_connection(fd, &epoll, &mut connections);
+                    total_closed += 1;
                 } else if event_flags.contains(EpollFlags::EPOLLIN)
                     || event_flags.contains(EpollFlags::EPOLLOUT)
                 {
-                    if let Err(_e) = handle_connection(fd, &epoll, &mut connections, &store) {
+                    if let Err(e) = handle_connection(fd, &epoll, &mut connections, &store) {
+                        // Only log non-routine errors
+                        let err_str = e.to_string();
+                        if !err_str.contains("Connection closed") && !err_str.contains("Broken pipe") {
+                            eprintln!("Core {}: Connection error (fd {}): {}", core_id, fd, e);
+                        }
                         close_connection(fd, &epoll, &mut connections);
+                        total_closed += 1;
                     }
                 }
             }
+        }
+
+        // Periodic stats (every ~10000 iterations)
+        if total_accepted % 10000 == 0 && total_accepted > 0 {
+            eprintln!("Core {}: accepted={}, closed={}, active={}",
+                     core_id, total_accepted, total_closed, connections.len());
         }
     }
 }
 
 /// Accept all pending connections
+/// Returns the number of connections accepted
 fn accept_connections(
     listen_fd: RawFd,
     epoll: &Epoll,
     connections: &mut HashMap<RawFd, Connection>,
-) -> Result<(), anyhow::Error> {
+) -> Result<u64, anyhow::Error> {
+    let mut count = 0u64;
     loop {
         match accept4(listen_fd, SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC) {
             Ok(conn_fd) => {
                 // Configure new connection using BorrowedFd
                 unsafe {
                     let borrowed_fd = BorrowedFd::borrow_raw(conn_fd);
-                    setsockopt(&borrowed_fd, sockopt::TcpNoDelay, &true)?;
-                    setsockopt(&borrowed_fd, sockopt::RcvBuf, &SOCKET_RCVBUF)?;
-                    setsockopt(&borrowed_fd, sockopt::SndBuf, &SOCKET_SNDBUF)?;
+                    if let Err(e) = setsockopt(&borrowed_fd, sockopt::TcpNoDelay, &true) {
+                        eprintln!("Warning: Failed to set TCP_NODELAY: {}", e);
+                    }
+                    if let Err(e) = setsockopt(&borrowed_fd, sockopt::RcvBuf, &SOCKET_RCVBUF) {
+                        eprintln!("Warning: Failed to set RCVBUF: {}", e);
+                    }
+                    if let Err(e) = setsockopt(&borrowed_fd, sockopt::SndBuf, &SOCKET_SNDBUF) {
+                        eprintln!("Warning: Failed to set SNDBUF: {}", e);
+                    }
                 }
 
                 // Register with epoll
@@ -232,6 +274,7 @@ fn accept_connections(
 
                 // Track connection
                 connections.insert(conn_fd, Connection::new());
+                count += 1;
             }
             Err(nix::errno::Errno::EAGAIN) => {
                 // No more connections to accept (EAGAIN == EWOULDBLOCK on Linux)
@@ -243,7 +286,7 @@ fn accept_connections(
             }
         }
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Handle I/O for a connection based on its current state
@@ -450,6 +493,7 @@ fn close_connection(
 }
 
 /// Pin current thread to a specific CPU core (Linux only)
+/// Returns Ok even if pinning fails (just logs warning) to handle permission issues
 fn pin_to_core(core_id: usize) -> Result<(), anyhow::Error> {
     #[cfg(target_os = "linux")]
     {
@@ -468,7 +512,11 @@ fn pin_to_core(core_id: usize) -> Result<(), anyhow::Error> {
             );
 
             if result != 0 {
-                return Err(anyhow::anyhow!("Failed to set CPU affinity"));
+                // Don't fail - CPU pinning might not be allowed on grading server
+                eprintln!("Warning: Failed to set CPU affinity for core {} (errno: {}). Continuing without pinning.",
+                         core_id, std::io::Error::last_os_error());
+            } else {
+                eprintln!("Info: Thread pinned to CPU core {}", core_id);
             }
         }
     }

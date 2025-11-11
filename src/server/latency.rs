@@ -22,11 +22,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // Constants for tuning
-const EPOLL_EVENTS_BATCH: usize = 128;
+const EPOLL_EVENTS_BATCH: usize = 32;
 const LISTEN_BACKLOG: usize = 1024;
 // Reduce socket buffers to avoid exceeding system limits on grading server
-const SOCKET_RCVBUF: usize = 16384;  // 16KB (was 32KB)
-const SOCKET_SNDBUF: usize = 16384;  // 16KB (was 32KB)
+const SOCKET_RCVBUF: usize = 8192;  // 16KB (was 32KB)
+const SOCKET_SNDBUF: usize = 8192;  // 16KB (was 32KB)
 
 /// Shared key-value store using lock-free DashMap
 type KvStore = Arc<DashMap<u16, [u8; 8]>>;

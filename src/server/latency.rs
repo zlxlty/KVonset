@@ -22,11 +22,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // Constants for tuning
-const EPOLL_EVENTS_BATCH: usize = 32;
+const EPOLL_EVENTS_BATCH: usize = 128;
 const LISTEN_BACKLOG: usize = 1024;
 // Reduce socket buffers to avoid exceeding system limits on grading server
-const SOCKET_RCVBUF: usize = 8192;  // 16KB (was 32KB)
-const SOCKET_SNDBUF: usize = 8192;  // 16KB (was 32KB)
+const SOCKET_RCVBUF: usize = 32768;  // 16KB (was 32KB)
+const SOCKET_SNDBUF: usize = 32768;  // 16KB (was 32KB)
 
 /// Shared key-value store using lock-free DashMap
 type KvStore = Arc<DashMap<u16, [u8; 8]>>;
@@ -38,15 +38,13 @@ enum ConnState {
         buf: [u8; 4],
         pos: usize,
     },
-    /// Reading the request body
+    /// Reading the request body (buffer stored in Connection.read_buf)
     ReadingRequest {
         len: usize,
-        buf: Vec<u8>,
         pos: usize,
     },
-    /// Writing the response
+    /// Writing the response (buffer stored in Connection.write_buf)
     WritingResponse {
-        buf: Vec<u8>,
         pos: usize,
     },
 }
@@ -54,6 +52,9 @@ enum ConnState {
 /// Per-connection metadata
 struct Connection {
     state: ConnState,
+    read_buf: Vec<u8>,   // Reusable buffer for request reading
+    write_buf: Vec<u8>,  // Reusable buffer for response serialization
+    epoll_flags: EpollFlags,  // Track current epoll registration flags
 }
 
 impl Connection {
@@ -63,6 +64,9 @@ impl Connection {
                 buf: [0; 4],
                 pos: 0,
             },
+            read_buf: Vec::with_capacity(1024),   // Pre-allocate for typical request
+            write_buf: Vec::with_capacity(2048),  // Pre-allocate for typical response
+            epoll_flags: EpollFlags::EPOLLIN | EpollFlags::EPOLLET,  // Initial flags
         }
     }
 }
@@ -417,9 +421,13 @@ fn handle_connection(
                         // Sanity check: reject huge messages
                         return Err(anyhow::anyhow!("Message too large"));
                     }
+
+                    // Reuse read_buf - resize only if necessary
+                    conn.read_buf.clear();
+                    conn.read_buf.resize(len, 0);  // Only allocates if len > current capacity
+
                     conn.state = ConnState::ReadingRequest {
                         len,
-                        buf: vec![0u8; len],
                         pos: 0,
                     };
                     continue;
@@ -429,9 +437,9 @@ fn handle_connection(
                 }
             }
 
-            ConnState::ReadingRequest { len, buf, pos } => {
-                // Read request body
-                let n = match read(fd, &mut buf[*pos..]) {
+            ConnState::ReadingRequest { len, pos } => {
+                // Read request body from conn.read_buf
+                let n = match read(fd, &mut conn.read_buf[*pos..]) {
                     Ok(0) => {
                         return Err(anyhow::anyhow!("Connection closed"));
                     }
@@ -452,20 +460,21 @@ fn handle_connection(
                 *pos += n;
                 if *pos == *len {
                     // Complete request received, process it
-                    let request = ClientRequest::deserialize(buf)?;
+                    let request = ClientRequest::deserialize(&conn.read_buf[..*len])?;
                     let response = process_request(request, store);
 
-                    // Serialize response
-                    let mut response_buf = Vec::new();
-                    response.serialize_into(&mut response_buf)?;
+                    // Reuse write_buf - clear it and reserve space for length prefix
+                    conn.write_buf.clear();
+                    conn.write_buf.extend_from_slice(&[0u8; 4]);  // Placeholder for length
 
-                    // Prepend length
-                    let response_len = response_buf.len() as u32;
-                    let mut full_response = response_len.to_be_bytes().to_vec();
-                    full_response.extend_from_slice(&response_buf);
+                    // Serialize response directly into write_buf after the length prefix
+                    response.serialize_into(&mut conn.write_buf)?;
+
+                    // Calculate actual response length and backfill the length prefix
+                    let response_len = (conn.write_buf.len() - 4) as u32;
+                    conn.write_buf[0..4].copy_from_slice(&response_len.to_be_bytes());
 
                     conn.state = ConnState::WritingResponse {
-                        buf: full_response,
                         pos: 0,
                     };
                     continue;
@@ -475,11 +484,11 @@ fn handle_connection(
                 }
             }
 
-            ConnState::WritingResponse { buf, pos } => {
-                // Write response
+            ConnState::WritingResponse { pos } => {
+                // Write response from conn.write_buf
                 let n = unsafe {
                     let borrowed_fd = BorrowedFd::borrow_raw(fd);
-                    match write(&borrowed_fd, &buf[*pos..]) {
+                    match write(&borrowed_fd, &conn.write_buf[*pos..]) {
                         Ok(n) => n,
                         Err(nix::errno::Errno::EAGAIN) => {
                             0 // EAGAIN == EWOULDBLOCK on Linux
@@ -499,12 +508,14 @@ fn handle_connection(
                 }
 
                 *pos += n;
-                if *pos == buf.len() {
-                    // Complete response sent, reset to reading next request
+                if *pos == conn.write_buf.len() {
+                    // Complete response sent - reset state
+                    // write_buf remains in conn for reuse
                     conn.state = ConnState::ReadingLength {
                         buf: [0; 4],
                         pos: 0,
                     };
+
                     // CRITICAL: Continue to drain any pending reads (edge-triggered epoll)
                     // Client may have sent next request while we were writing response
                     continue;
@@ -516,9 +527,9 @@ fn handle_connection(
         }
     }
 
-    // Re-arm epoll for this connection
+    // Re-arm epoll for this connection only if flags changed
     // No EPOLLONESHOT to avoid race condition between EAGAIN and re-arm
-    let flags = match &conn.state {
+    let desired_flags = match &conn.state {
         ConnState::WritingResponse { .. } => {
             EpollFlags::EPOLLIN | EpollFlags::EPOLLOUT | EpollFlags::EPOLLET
         }
@@ -527,17 +538,23 @@ fn handle_connection(
         }
     };
 
-    let mut event = EpollEvent::new(flags, fd as u64);
+    // Only call epoll.modify() if flags actually changed
+    if conn.epoll_flags != desired_flags {
+        let mut event = EpollEvent::new(desired_flags, fd as u64);
 
-    // CRITICAL: If re-arming fails, close connection to avoid hang
-    let modify_result = unsafe {
-        let borrowed_fd = BorrowedFd::borrow_raw(fd);
-        epoll.modify(&borrowed_fd, &mut event)
-    };
+        // CRITICAL: If modifying fails, close connection to avoid hang
+        let modify_result = unsafe {
+            let borrowed_fd = BorrowedFd::borrow_raw(fd);
+            epoll.modify(&borrowed_fd, &mut event)
+        };
 
-    if let Err(e) = modify_result {
-        eprintln!("Failed to re-arm epoll for fd {}: {} - closing connection", fd, e);
-        return Err(anyhow::anyhow!("Failed to re-arm epoll: {}", e));
+        if let Err(e) = modify_result {
+            eprintln!("Failed to modify epoll for fd {}: {} - closing connection", fd, e);
+            return Err(anyhow::anyhow!("Failed to modify epoll: {}", e));
+        }
+
+        // Update tracked flags
+        conn.epoll_flags = desired_flags;
     }
 
     Ok(())

@@ -60,13 +60,32 @@ pub struct RequestStat {
 
 /// Send `req` and return its corresponding `ServerResponse`.
 /// `buf` is a scratchpad you can use reuse allocations. It will be empty (length = 0), but with unspecified capacity.
-// TODO: implement this function
 fn do_one_request(
     conn: &mut TcpStream,
     req: ClientRequest,
     buf: &mut Vec<u8>,
 ) -> Result<ServerResponse, anyhow::Error> {
-    todo!();
+    // Serialize the request into the buffer
+    req.serialize_into(&mut *buf)?;
+
+    // Send length prefix (4 bytes, big-endian u32) followed by the serialized data
+    let len = buf.len() as u32;
+    conn.write_all(&len.to_be_bytes())?;
+    conn.write_all(buf)?;
+
+    // Read the response length prefix
+    let mut len_buf = [0u8; 4];
+    conn.read_exact(&mut len_buf)?;
+    let response_len = u32::from_be_bytes(len_buf) as usize;
+
+    // Read the full response
+    buf.clear();
+    buf.resize(response_len, 0);
+    conn.read_exact(buf)?;
+
+    // Deserialize and return the response
+    let response = ServerResponse::deserialize(buf)?;
+    Ok(response)
 }
 
 /// Implement partially_open_loop request generation.

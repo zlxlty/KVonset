@@ -5,6 +5,8 @@ use std::{net::SocketAddrV4, path::PathBuf, time::Duration};
 // significant part of the project's functionality. For example, using an async runtime such as
 // `tokio` is explicitly not allowed.
 
+mod latency;
+
 #[derive(Debug, Clone, clap::ValueEnum)]
 pub enum Serve {
     LatencySlo,
@@ -20,8 +22,11 @@ impl Serve {
         path: PathBuf,
     ) -> Result<(), anyhow::Error> {
         match self {
-            Self::LatencySlo | Self::ThroughputSlo | Self::MixedSlo => {
-                todo!();
+            Self::LatencySlo => {
+                latency::serve(server_addr, runtime_hint, path)
+            }
+            Self::ThroughputSlo | Self::MixedSlo => {
+                todo!("Throughput and Mixed SLO implementations not yet complete");
             }
         }
     }

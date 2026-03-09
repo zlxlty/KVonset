@@ -54,10 +54,11 @@ const SOCKET_RCVBUF: usize = 32768;  // 16KB (was 32KB)
 const SOCKET_SNDBUF: usize = 32768;  // 16KB (was 32KB)
 
 // Hot key optimization: top 128 keys are stored in lock-free atomic array
-// This covers ~80% of accesses with Zipfian(1024, 1) distribution
+// With Zipfian(1024, 1) distribution, keys 1-128 receive ~72% of accesses
+// (Key 0 receives zero accesses since Zipf samples start at 1)
 const HOT_KEY_COUNT: usize = 128;
 
-/// Lock-free storage for hot keys (keys 0-127)
+/// Lock-free storage for hot keys (keys 1-128)
 /// Uses atomic u64 to store 8-byte values without locking
 struct HotKeyStore {
     values: [AtomicU64; HOT_KEY_COUNT],
@@ -74,8 +75,9 @@ impl HotKeyStore {
 
     #[inline(always)]
     fn get(&self, key: u16) -> Option<[u8; 8]> {
-        if (key as usize) < HOT_KEY_COUNT {
-            let val = self.values[key as usize].load(Ordering::Acquire);
+        // Cache keys 1-128 (Zipf samples start at 1, not 0)
+        if key >= 1 && (key as usize) <= HOT_KEY_COUNT {
+            let val = self.values[(key - 1) as usize].load(Ordering::Acquire);
             Some(val.to_be_bytes())
         } else {
             None
@@ -84,9 +86,10 @@ impl HotKeyStore {
 
     #[inline(always)]
     fn put(&self, key: u16, value: [u8; 8]) {
-        if (key as usize) < HOT_KEY_COUNT {
+        // Cache keys 1-128 (Zipf samples start at 1, not 0)
+        if key >= 1 && (key as usize) <= HOT_KEY_COUNT {
             let val = u64::from_be_bytes(value);
-            self.values[key as usize].store(val, Ordering::Release);
+            self.values[(key - 1) as usize].store(val, Ordering::Release);
         }
     }
 }
